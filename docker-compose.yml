@@ -1,0 +1,12 @@
+services:
+  pattern-align:
+    build: .
+    container_name: pattern-align
+    ports:
+      - "8000:8000"
+    volumes:
+      - pattern-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  pattern-data:
