@@ -45,6 +45,20 @@
   details { margin-top:8px; }
   summary { cursor:pointer; font-size:13px; color:var(--blue); }
   .hint { font-size:12px; color:#7b8794; margin-top:6px; }
+  .seg-table td { vertical-align:top; }
+  .num { text-align:center; white-space:nowrap; }
+  .ov-cell { text-align:left; }
+  .ov { display:inline-block; margin:2px 6px 2px 0; padding:2px 8px; border-radius:10px;
+        background:#eef6ff; border:1px solid #cfe3fb; font-size:12px; white-space:nowrap; }
+  .ov.zero { background:#f5f6f8; border-color:var(--line); color:#7b8794; }
+  .ov b { font-weight:600; color:#1f2933; }
+  .ov.zero b { color:#7b8794; }
+  .ov-empty { color:#9aa5b1; font-size:12px; }
+  .totals-wrap { max-height:420px; overflow:auto; }
+  .badge { display:inline-block; padding:1px 8px; border-radius:9px; font-size:12px;
+           background:#e8f6ef; color:#1e7e46; }
+  .badge.full { background:#fff4e5; color:var(--amber); }
+  .badge.zero { background:#f0f2f5; color:#7b8794; }
 </style>
 </head>
 <body>
@@ -176,48 +190,125 @@ function escapeHtml(s) {
     ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+// 对位结果按“段”展示：每个段只列出与它实际重合的收褶区，
+// 包括收量为 0 的重合区；新接口给稀疏的 segment_regions，
+// 旧的（v1）数据则从稠密 region_ease 现场还原同样的稀疏结构。
+// 收褶区已按 lo 升序、互不重叠，用双指针扫描，避免逐段遍历全部区。
+function normalizeSegments(r) {
+  if (Array.isArray(r.segment_regions)) return r.segment_regions;
+  const pts = r.sleeve_points;
+  const regs = r.regions;
+  const out = [];
+  let k0 = 0;
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const sp = pts[i], hi = pts[i + 1];
+    const row = (r.region_ease && r.region_ease[i]) || [];
+    const slices = [];
+    let k = k0;
+    while (k < regs.length && regs[k].lo < hi) {
+      const rg = regs[k];
+      if (rg.hi > sp) {
+        slices.push([k, Math.min(hi, rg.hi) - Math.max(sp, rg.lo), row[k] || 0]);
+      }
+      k++;
+    }
+    out.push(slices);
+    while (k0 < regs.length && regs[k0].hi <= hi) k0++;
+  }
+  return out;
+}
+
 function renderResult(r, stale) {
   $('resultCard').style.display = '';
   $('resultTitle').innerHTML = '对位结果表' +
     (stale ? '<span class="stale-tag">旧结果（上次成功对位）</span>' : '');
-  const m = r.regions.length;
-  // 表一：袖窿定位点
+  const segs = normalizeSegments(r);
+  let overlapCount = 0;
   let ptsRows = '';
+  // 定位点可能上千条：分块拼接，避免逐条 += 造成平方级字符串复制
+  const ptsChunks = [];
   r.sleeve_points.forEach((sp, i) => {
     const ap = r.armhole_points[i];
     const end = (i === 0 || i === r.sleeve_points.length - 1);
-    ptsRows += `<tr><td>${i + 1}</td><td>${sp}</td><td>${ap}</td>
-      <td>${end ? '缝线端点（自动对齐）' : '系统补齐'}</td></tr>`;
+    ptsChunks.push(`<tr><td>${i + 1}</td><td>${sp}</td><td>${ap}</td>`
+      + `<td>${end ? '缝线端点（自动对齐）' : '系统补齐'}</td></tr>`);
+    if (ptsChunks.length >= 500) { ptsRows += ptsChunks.join(''); ptsChunks.length = 0; }
   });
-  // 表二：各段在每个区的收量
-  let regionHead = r.regions.map((rg, k) =>
-    `<th>区${k + 1}<br><span class="muted">${rg.lo}~${rg.hi}mm</span></th>`).join('');
+  ptsRows += ptsChunks.join('');
   let segRows = '';
-  r.segment_sleeve.forEach((s, i) => {
-    const zs = r.region_ease[i].map((z) => `<td>${z}</td>`).join('');
-    segRows += `<tr>
-      <td>第 ${i + 1} 段</td>
-      <td>${r.sleeve_points[i]} ~ ${r.sleeve_points[i + 1]}</td>
-      <td>${s}</td><td>${r.segment_armhole[i]}</td><td>${r.segment_ease[i]}</td>
-      ${zs}
-    </tr>`;
+  const segChunks = [];
+  segs.forEach((slices, i) => {
+    const chips = slices.map(([k, ov, z]) => {
+      const rg = r.regions[k];
+      const cls = z === 0 ? 'ov zero' : 'ov';
+      return `<span class="${cls}" title="区${k + 1} 与第 ${i + 1} 段重合 ${ov}mm">`
+        + `区${k + 1} <span class="muted">${rg.lo}~${rg.hi}mm</span><br>`
+        + `收 <b>${z}</b> / 重合 ${ov}mm</span>`;
+    }).join('');
+    overlapCount += slices.length;
+    segChunks.push(`<tr>
+      <td class="num">第 ${i + 1} 段</td>
+      <td class="num">${r.sleeve_points[i]} ~ ${r.sleeve_points[i + 1]}</td>
+      <td class="num">${r.segment_sleeve[i]}</td>
+      <td class="num">${r.segment_armhole[i]}</td>
+      <td class="num"><b>${r.segment_ease[i]}</b></td>
+      <td class="ov-cell">${chips || '<span class="ov-empty">无重合的收褶区</span>'}</td>
+    </tr>`);
+    if (segChunks.length >= 500) { segRows += segChunks.join(''); segChunks.length = 0; }
   });
-  let totalRow = `<tr style="font-weight:700;background:#eef2f7">
-      <td colspan="4">各区合计 / 上限（mm）</td><td>${r.segment_ease.reduce((a,b)=>a+b,0)}</td>
-      ${r.regions.map((rg, k) => `<td>${r.region_totals[k]} / ${Math.min(rg.cap, rg.hi-rg.lo)}</td>`).join('')}
-    </tr>`;
+  segRows += segChunks.join('');
+  const totalEase = r.segment_ease.reduce((a, b) => a + b, 0);
   $('resultBody').innerHTML = `
     <h3 style="font-size:14px;margin:4px 0 8px">一、袖窿定位点（共 ${r.sleeve_points.length} 个，含两端）</h3>
     <div class="seg-table-wrap"><table>
       <thead><tr><th>序号</th><th>袖片位置（mm）</th><th>袖窿位置（mm）</th><th>来源</th></tr></thead>
       <tbody>${ptsRows}</tbody></table></div>
-    <h3 style="font-size:14px;margin:18px 0 8px">二、各段在每个收褶区的收量（mm）</h3>
-    <div class="seg-table-wrap"><table>
-      <thead><tr><th>段</th><th>袖片区间（mm）</th><th>袖片段长</th>
-        <th>袖窿段长</th><th>本段收短</th>${regionHead}</tr></thead>
-      <tbody>${segRows}${totalRow}</tbody></table></div>
-    <p class="hint">校验：每段袖片段长 ≥ 袖窿段长；收短量全部来自该段与收褶区的重合部分；
-       每个区跨段合计不超过其上限；对位点严格递增、互不重合。</p>`;
+    <h3 style="font-size:14px;margin:18px 0 8px">二、各段实际重合的收褶区及收量（mm）</h3>
+    <p class="muted" style="margin:0 0 8px">共 ${segs.length} 段、${overlapCount} 处段-区重合；
+       只列出与该段实际重合的收褶区，收量为 0 的重合区也保留（灰色）。</p>
+    <div class="seg-table-wrap"><table class="seg-table">
+      <thead><tr><th style="width:90px">段</th><th>袖片区间（mm）</th><th>袖片段长</th>
+        <th>袖窿段长</th><th>本段收短</th><th>实际重合的收褶区（收量 / 重合长度）</th></tr></thead>
+      <tbody>${segRows}</tbody></table></div>
+    <p class="hint">合计收短 ${totalEase}mm。校验：每段袖片段长 ≥ 袖窿段长；收短量全部来自该段与收褶区的重合部分；
+       每个区跨段合计不超过其上限；对位点严格递增、互不重合。</p>
+    <details id="totalsDetails">
+      <summary>查各区合计（共 ${r.regions.length} 个收褶区）</summary>
+      <div id="totalsBody" class="totals-wrap"></div>
+    </details>`;
+  const det = $('totalsDetails');
+  det.addEventListener('toggle', () => {
+    if (!det.open || det.dataset.filled) return;
+    det.dataset.filled = '1';
+    $('totalsBody').innerHTML = renderRegionTotals(r);
+  });
+}
+
+function renderRegionTotals(r) {
+  const chunks = [];
+  let rows = '';
+  r.regions.forEach((rg, k) => {
+    const cap = Math.min(rg.cap, rg.hi - rg.lo);
+    const total = r.region_totals[k] || 0;
+    const badge = total === 0 ? '<span class="badge zero">未用</span>'
+      : (total >= cap ? '<span class="badge full">已用满</span>'
+                      : '<span class="badge">部分使用</span>');
+    chunks.push(`<tr><td class="num">${k + 1}</td><td class="num">${rg.lo} ~ ${rg.hi}</td>
+      <td class="num">${cap}</td><td class="num"><b>${total}</b></td>
+      <td class="num">${cap - total}</td><td class="num">${badge}</td></tr>`);
+    if (chunks.length >= 500) { rows += chunks.join(''); chunks.length = 0; }
+  });
+  rows += chunks.join('');
+  return `<table>
+    <thead><tr><th>区号</th><th>区间（mm）</th><th>可用上限（mm）</th>
+      <th>各区合计收量（mm）</th><th>剩余（mm）</th><th>状态</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+async function loadSaved() {
+  const resp = await fetch('/api/last?format=sparse');
+  const data = await resp.json();
+  if (data.result) renderResult(data.result, true);
 }
 
 $('solveBtn').onclick = async () => {
@@ -225,9 +316,9 @@ $('solveBtn').onclick = async () => {
   const payload = collectPayload();
   let resp;
   try {
-    resp = await fetch('/api/solve', {
+    resp = await fetch('/api/solve?format=sparse', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON(payload),
+      body: JSON.stringify(payload),
     });
   } catch (e) {
     showAlerts(['网络错误：' + e.message], 'error');
@@ -253,12 +344,8 @@ $('clearBtn').onclick = async () => {
   showAlerts(['已清除保存的旧结果。'], 'ok');
 };
 
-// 载入页面时若存在旧结果则展示
-(async () => {
-  const resp = await fetch('/api/last');
-  const data = await resp.json();
-  if (data.result) renderResult(data.result, true);
-})();
+// 载入页面时若存在已保存的表（新表或旧数据卷）则展示，并标为旧结果
+loadSaved();
 
 // 默认示例：100mm 袖片收至 80mm，两个定位点、两个收褶区
 addPoint(40, ''); addPoint(70, '');

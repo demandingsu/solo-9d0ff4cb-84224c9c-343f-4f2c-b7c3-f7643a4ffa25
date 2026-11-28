@@ -19,8 +19,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Optional
 
 INF = 10**9
+
+# 每个段只保留“实际与该段重合”的收褶区，条目为
+# (收褶区下标, 本段与该区的重合长度, 本段从该区实际收走的量)。
+# 重合长度为 0 的区不进入列表；重合但本段收量为 0 的区仍保留，
+# 供对位页原样列出（版师需要看到“有重合、但本次没从这里收”）。
+RegionSlice = tuple[int, int, int]
 
 
 class SolveError(Exception):
@@ -59,10 +66,60 @@ class SolveResult:
     segment_armhole: list[int]        # 各段袖窿段长 a_i
     segment_ease: list[int]           # 各段收短量 f_i
     regions: list[Region]
-    # region_ease[i][k]：第 i 段在第 k 区的收量
+    # region_ease[i][k]：第 i 段在第 k 区的收量（稠密矩阵，供旧接口/旧数据使用）
     region_ease: list[list[int]]
     region_totals: list[int]          # 各区合计收量
     warnings: list[str]
+    # segment_regions[i]：第 i 段实际重合的收褶区（按区下标升序），
+    # 布局为 (k, 重合长度, 本段收量)，只含重合长度 > 0 的区。
+    # 这是对位页的规范数据源，大小与“实际重合数”成正比。
+    segment_regions: list[list[RegionSlice]] = field(default_factory=list)
+
+    def region_ease_at(self, i: int, k: int) -> int:
+        """第 i 段在第 k 区的收量（先查稀疏数据，缺失回退到稠密矩阵）。"""
+        for kk, _ov, z in self.segment_regions[i]:
+            if kk == k:
+                return z
+        return self.region_ease[i][k]
+
+
+def make_result(obj: dict) -> SolveResult:
+    """从 dict（存储的 JSON / 旧数据卷）还原 SolveResult。
+
+    旧数据卷里没有 segment_regions，此时从稠密 region_ease 就地重建，
+    region_ease 本身保持原样（仍是 list[list[int]]），由调用方按需使用。
+    """
+    data = dict(obj)
+    regions = [r if isinstance(r, Region) else Region(**r)
+               for r in data.get("regions", [])]
+    data["regions"] = regions
+    segment_regions = data.get("segment_regions")
+    if segment_regions is None:
+        # v1 旧数据卷：从稠密 region_ease 重建稀疏结构（双指针，避免 n×m）
+        segment_regions = []
+        k0 = 0
+        for i, row in enumerate(data.get("region_ease") or []):
+            seg_lo = data["sleeve_points"][i]
+            seg_hi = data["sleeve_points"][i + 1]
+            slices: list[RegionSlice] = []
+            k = k0
+            while k < len(regions) and regions[k].lo < seg_hi:
+                rg = regions[k]
+                if rg.hi > seg_lo:
+                    z = int(row[k]) if k < len(row) else 0
+                    slices.append((k, min(seg_hi, rg.hi) - max(seg_lo, rg.lo), z))
+                k += 1
+            segment_regions.append(slices)
+            while k0 < len(regions) and regions[k0].hi <= seg_hi:
+                k0 += 1
+    data["segment_regions"] = [list(map(tuple, row)) for row in segment_regions]
+    if not data.get("region_ease"):
+        # v2 存储不含稠密矩阵：构造惰性视图，旧字段按需展开。
+        data["region_ease"] = _LazyDenseRegionEase(
+            len(regions), data["segment_regions"])
+    data.setdefault("warnings", [])
+    known = set(SolveResult.__dataclass_fields__)
+    return SolveResult(**{k: v for k, v in data.items() if k in known})
 
 
 # --------------------------------------------------------------------------- #
@@ -114,6 +171,7 @@ def parse_input(payload: dict) -> Input:
     if len(points) != len(raw_points):
         errors.append("袖片定位点存在重复，已去重；对位点必须互不重合")
     full_points = [0, *points, sleeve_len]
+    point_set = set(full_points)  # 锁点校验 O(1)，避免上千点时的平方级查找
 
     raw_regions = payload.get("regions") or []
     if not isinstance(raw_regions, list):
@@ -160,7 +218,7 @@ def parse_input(payload: dict) -> Input:
         except SolveError as exc:
             errors.extend(exc.messages)
             continue
-        if sp not in full_points:
+        if sp not in point_set:
             errors.append(f"锁点袖片位置 {sp}mm 不是已录入的袖片定位点（含两端）")
             continue
         locks[sp] = ap
@@ -258,6 +316,7 @@ def solve(payload: dict) -> SolveResult:
     n = len(pts) - 1
     seg_len = [pts[i] - pts[i - 1] for i in range(1, n + 1)]
     E = Ls - La  # 总收短量
+    pos_of = {p: i for i, p in enumerate(pts)}  # 锁点查找 O(1)，避免逐点扫描
 
     warnings: list[str] = []
     for k, r in enumerate(data.regions):
@@ -272,7 +331,7 @@ def solve(payload: dict) -> SolveResult:
     # 锁点给出 y_i：由 F_i = x_i - y_i（累计收短 = 袖片坐标 - 袖窿坐标）
     locked_F: dict[int, int] = {}
     for sp, ap in data.locks.items():
-        i = pts.index(sp)  # 定位点下标，0..n
+        i = pos_of[sp]  # 定位点下标，0..n
         if i == 0:
             if ap != 0:
                 raise SolveError("缝线起点锁点必须对齐袖窿起点 0mm")
@@ -322,15 +381,34 @@ def solve(payload: dict) -> SolveResult:
         prev_lo, prev_hi = lo[i], hi[i]
 
     # 段 i（1..n）与区 k 的重合长度，以及 f_i 非锁上界 s_i-1
-    overlap: list[list[int]] = [[0] * len(data.regions) for _ in range(n)]
+    #
+    # 稀疏化：两个指针扫一遍，只记录每段“实际重合”的区，复杂度
+    # O(n + m + 实际重合数)，避免构造 n×m 的稠密矩阵。收褶区互不重叠且已按
+    # lo 排序，故每段的候选区是一个连续下标窗口；已在本段结束前结束的区
+    # 对后续段也必然没有重合，可直接跳过。
+    m = len(data.regions)
+    seg_slices: list[list[RegionSlice]] = [[] for _ in range(n)]
+    # 反向索引：区 k 实际重合的 (段号, 重合长度)，段号升序。
+    # 两者总条目数都等于实际重合数。
+    region_segments: list[list[tuple[int, int]]] = [[] for _ in range(m)]
+    seg_overlap_total = [0] * n
     max_fi = [seg_len[i - 1] - 1 for i in range(1, n + 1)]
+    k_start = 0
     for i in range(1, n + 1):
         seg_lo, seg_hi = pts[i - 1], pts[i]
         total_available = 0
-        for k, r in enumerate(data.regions):
-            ov = max(0, min(seg_hi, r.hi) - max(seg_lo, r.lo))
-            overlap[i - 1][k] = ov
-            total_available += ov
+        k = k_start
+        while k < m and data.regions[k].lo < seg_hi:
+            r = data.regions[k]
+            if r.hi > seg_lo:
+                ov = min(seg_hi, r.hi) - max(seg_lo, r.lo)
+                seg_slices[i - 1].append((k, ov, 0))
+                region_segments[k].append((i, ov))
+                total_available += ov
+            k += 1
+        seg_overlap_total[i - 1] = total_available
+        while k_start < m and data.regions[k_start].hi <= seg_hi:
+            k_start += 1
         if total_available < lo[i] - hi[i - 1]:
             raise SolveError(
                 f"第 {i} 段（袖片 {seg_lo}~{seg_hi}mm）与所有收褶区重合部分"
@@ -355,14 +433,13 @@ def solve(payload: dict) -> SolveResult:
     # 守恒：B_i 上 sum_k z_ik = f_i；D_b 上块内各段 f_i 之和 = W_b。
     # 各块 W_b 之和恰为 E，故最大流达到 E ⇔ 存在满足全部约束的整数对位方案。
     # ---------------------------------------------------------------------- #
-    m = len(data.regions)
     region_cap = [min(r.cap, r.hi - r.lo) for r in data.regions]
     boundary = sorted({0, n, *locked_F.keys()})
     blocks = [(boundary[b], boundary[b + 1]) for b in range(len(boundary) - 1)]
-    block_of_seg: dict[int, int] = {}
+    block_of_seg = [0] * n
     for bi, (start, end) in enumerate(blocks):
         for i in range(start + 1, end + 1):
-            block_of_seg[i] = bi
+            block_of_seg[i - 1] = bi
 
     R0 = 0
     B0 = R0 + m
@@ -371,25 +448,25 @@ def solve(payload: dict) -> SolveResult:
     TT = SS + 1
     dinic = Dinic(TT + 1)
 
-    z_edges: dict[tuple[int, int], tuple[int, int, int]] = {}  # (i,k)->(节点,边下标,原容量)
-    f_edges: dict[int, tuple[int, int]] = {}                  # i -> (B节点, 边下标)
+    z_edges: dict[tuple[int, int], tuple[int, int]] = {}  # (i,k)->(节点,边下标)
+    f_edges: dict[int, tuple[int, int]] = {}              # i -> (B节点, 边下标)
 
     # SS -> R_k：区总上限
     for k in range(m):
         if region_cap[k] > 0:
             dinic.add(SS, R0 + k, region_cap[k], f"SS->R{k}")
-    # R_k -> B_i：段-区重合产能
+    # R_k -> B_i：段-区重合产能（只遍历实际重合的段-区对）。
+    # 按“区优先、段号升序”插入，与原实现的边序一致，从而在可行输入上
+    # 得到与原版逐位相同的定位点与收量。
     for k in range(m):
-        for i in range(1, n + 1):
-            cap = overlap[i - 1][k]
-            if cap > 0:
-                idx = dinic.add(R0 + k, B0 + i - 1, cap, f"R{k}->B{i}")
-                z_edges[(i, k)] = (R0 + k, idx, cap)
+        for i, ov in region_segments[k]:
+            idx = dinic.add(R0 + k, B0 + i - 1, ov, f"R{k}->B{i}")
+            z_edges[(i, k)] = (R0 + k, idx)
     # B_i -> D_b：段上限
     for i in range(1, n + 1):
-        cap = min(max_fi[i - 1], sum(overlap[i - 1]))
+        cap = min(max_fi[i - 1], seg_overlap_total[i - 1])
         if cap > 0:
-            idx = dinic.add(B0 + i - 1, D0 + block_of_seg[i], cap, f"B{i}->D")
+            idx = dinic.add(B0 + i - 1, D0 + block_of_seg[i - 1], cap, f"B{i}->D")
             f_edges[i] = (B0 + i - 1, idx)
     # D_b -> TT：块固定总量
     for bi, (start, end) in enumerate(blocks):
@@ -399,33 +476,45 @@ def solve(payload: dict) -> SolveResult:
 
     flow = dinic.max_flow(SS, TT)
     if flow != E:
-        raise SolveError(_flow_diagnose(data, lo, hi, overlap, max_fi,
-                                        region_cap, E, boundary))
+        raise SolveError(_flow_diagnose(data, lo, hi, seg_slices, seg_overlap_total,
+                                        max_fi, region_cap, E, boundary))
 
-    # 读解（所有边下界为 0，真实流量 = orig - cap）
+    # 读解（所有边下界为 0，真实流量 = orig - cap）。
+    # 每个段只遍历自己实际重合的区，结果结构天然稀疏。
     f = [0] * n
     for i in range(1, n + 1):
         if i in f_edges:
             node, idx = f_edges[i]
             e = dinic.g[node][idx]
             f[i - 1] = e.orig - e.cap
-    z = [[0] * m for _ in range(n)]
-    for (i, k), (node, idx, _orig) in z_edges.items():
-        e = dinic.g[node][idx]
-        z[i - 1][k] = e.orig - e.cap
+    seg_region_z: list[list[RegionSlice]] = [[] for _ in range(n)]
+    for i in range(n):
+        z_sum = 0
+        for k, ov, _z in seg_slices[i]:
+            node, idx = z_edges[(i + 1, k)]
+            e = dinic.g[node][idx]
+            z_val = e.orig - e.cap
+            if z_val < 0 or z_val > ov:
+                raise SolveError("内部错误：段与区的收量越界")
+            seg_region_z[i].append((k, ov, z_val))
+            z_sum += z_val
+        if z_sum != f[i]:
+            raise SolveError("内部错误：分段收量与区收量不平")
+        if f[i] < 0 or f[i] > max_fi[i]:
+            raise SolveError("内部错误：求解器给出的段收短量越界")
+
+    # 每个区从各段实际收走的量：只遍历实际重合的段-区对。
+    region_totals = [0] * m
+    for i in range(n):
+        for k, _ov, z_val in seg_region_z[i]:
+            region_totals[k] += z_val
+    for k in range(m):
+        if region_totals[k] > region_cap[k]:
+            raise SolveError("内部错误：收褶区超限")
 
     F = [0] * (n + 1)
     for i in range(1, n + 1):
         F[i] = F[i - 1] + f[i - 1]
-    # 数值自检
-    for i in range(n):
-        if f[i] < 0 or f[i] > max_fi[i]:
-            raise SolveError("内部错误：求解器给出的段收短量越界")
-        if sum(z[i]) != f[i]:
-            raise SolveError("内部错误：分段收量与区收量不平")
-    for k in range(m):
-        if sum(z[i][k] for i in range(n)) > region_cap[k]:
-            raise SolveError("内部错误：收褶区超限")
     if F[n] != E:
         raise SolveError("内部错误：总收短量不匹配")
     # 锁点复核：每个锁定定位点的累计收短量必须等于 F_i = x_i - y_i
@@ -440,13 +529,13 @@ def solve(payload: dict) -> SolveResult:
     armhole_points.append(La)
     # 锁点一致性
     for sp, ap in data.locks.items():
-        i = pts.index(sp)
+        i = pos_of[sp]
         if armhole_points[i] != ap:
             raise SolveError("内部错误：锁点未被满足")
 
     seg_arm = [armhole_points[i] - armhole_points[i - 1] for i in range(1, n + 1)]
-    region_totals = [sum(z[i][k] for i in range(n)) for k in range(m)]
 
+    # region_ease 只在旧接口路径上按需构造稠密矩阵，避免新页面为 n×m 付费。
     return SolveResult(
         sleeve_len=Ls,
         armhole_len=La,
@@ -456,15 +545,73 @@ def solve(payload: dict) -> SolveResult:
         segment_armhole=seg_arm,
         segment_ease=f,
         regions=data.regions,
-        region_ease=z,
+        region_ease=_LazyDenseRegionEase(m, seg_region_z),
         region_totals=region_totals,
         warnings=warnings,
+        segment_regions=seg_region_z,
     )
 
 
-def _flow_diagnose(data: Input, lo, hi, overlap, max_fi,
-                   region_cap, E, boundary) -> list[str]:
-    """最大流无法达到 E 时，给出尽量具体的冲突说明。"""
+class _LazyDenseRegionEase:
+    """region_ease 的惰性稠密视图：行为等同 list[list[int]]，但按行缓存。"""
+
+    __slots__ = ("_m", "_slices", "_rows")
+
+    def __init__(self, m: int, slices: list[list[RegionSlice]]):
+        self._m = m
+        self._slices = slices
+        self._rows: list[Optional[list[int]]] = [None] * len(slices)
+
+    def __len__(self) -> int:
+        return len(self._slices)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        if i < 0:
+            i += len(self)
+        if i < 0 or i >= len(self):
+            raise IndexError("region_ease 下标越界")
+        row = self._rows[i]
+        if row is None:
+            row = [0] * self._m
+            for k, _ov, z in self._slices[i]:
+                row[k] = z
+            self._rows[i] = row
+        return row
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]
+
+    def __eq__(self, other) -> bool:
+        if len(self) != len(other):
+            return False
+        return all(self[i] == other[i] for i in range(len(self)))
+
+    def __repr__(self) -> str:
+        return repr([self[i] for i in range(len(self))])
+
+
+def region_ease_matrix(result: SolveResult) -> list[list[int]]:
+    """把稀疏收量展开为旧格式的 n×m 稠密矩阵（只在兼容旧接口时调用）。"""
+    m = len(result.regions)
+    matrix: list[list[int]] = []
+    for row in result.segment_regions:
+        dense = [0] * m
+        for k, _ov, z in row:
+            dense[k] = z
+        matrix.append(dense)
+    return matrix
+
+
+def _flow_diagnose(data: Input, lo, hi, seg_slices, seg_overlap_total,
+                   max_fi, region_cap, E, boundary) -> list[str]:
+    """最大流无法达到 E 时，给出尽量具体的冲突说明。
+
+    只遍历实际重合的段-区对与块边界，复杂度随
+    O(段数 + 区数 + 实际重合数 + 块数) 增长。
+    """
     n = len(data.sleeve_points) - 1
     msgs: list[str] = []
 
@@ -476,15 +623,20 @@ def _flow_diagnose(data: Input, lo, hi, overlap, max_fi,
         )
         return msgs
 
+    # 每段产能：min(段长-1, 该段全部重合产能)，并做前缀和供块检查 O(1) 查询
+    seg_cap = [min(max_fi[i], seg_overlap_total[i]) for i in range(n)]
+    prefix = [0] * (n + 1)
+    for i in range(n):
+        prefix[i + 1] = prefix[i] + seg_cap[i]
+
     # 2) 逐段：锁点要求的最小收量 vs 该段重合产能 / 段长约束
     for i in range(1, n + 1):
         must = lo[i] - hi[i - 1]
-        cap_i = min(sum(overlap[i - 1]), max_fi[i - 1])
-        if must > cap_i:
+        if must > seg_cap[i - 1]:
             msgs.append(
                 f"第 {i} 段（袖片 {data.sleeve_points[i - 1]}~"
                 f"{data.sleeve_points[i]}mm）受锁点约束至少收 {must}mm，"
-                f"但该段与收褶区重合部分最多收 {cap_i}mm，锁点无法满足"
+                f"但该段与收褶区重合部分最多收 {seg_cap[i - 1]}mm，锁点无法满足"
             )
     if msgs:
         return msgs
@@ -493,10 +645,7 @@ def _flow_diagnose(data: Input, lo, hi, overlap, max_fi,
     for b in range(len(boundary) - 1):
         start, end = boundary[b], boundary[b + 1]
         w = lo[end] - lo[start]
-        cap_block = sum(
-            min(max_fi[i - 1], sum(overlap[i - 1]))
-            for i in range(start + 1, end + 1)
-        )
+        cap_block = prefix[end] - prefix[start]
         if w > cap_block:
             msgs.append(
                 f"袖片定位点 {data.sleeve_points[start]}~{data.sleeve_points[end]}mm "
@@ -506,18 +655,19 @@ def _flow_diagnose(data: Input, lo, hi, overlap, max_fi,
     if msgs:
         return msgs
 
-    # 4) 逐区：与该区重合的各段总需求压力 vs 区上限
+    # 4) 逐区：只能靠某一个区收短的段，其需求是否已超过该区上限
+    forced_by_region = [0] * len(data.regions)
+    for i in range(1, n + 1):
+        slices = seg_slices[i - 1]
+        if len(slices) == 1:
+            k, ov, _z = slices[0]
+            forced_by_region[k] += min(lo[i] - hi[i - 1], ov)
     for k, r in enumerate(data.regions):
-        cap = region_cap[k]
-        # 若所有“只能靠这个区”的段需求已超上限
-        forced = 0
-        for i in range(1, n + 1):
-            if overlap[i - 1][k] > 0 and sum(overlap[i - 1]) <= overlap[i - 1][k]:
-                forced += min(lo[i] - hi[i - 1], overlap[i - 1][k])
-        if forced > cap:
+        if forced_by_region[k] > region_cap[k]:
             msgs.append(
-                f"收褶区 {k + 1}（{r.lo}~{r.hi}mm，上限 {cap}mm）容量不足："
-                f"仅能由该区收短的段就至少需要 {forced}mm，上限被跨段共用占满"
+                f"收褶区 {k + 1}（{r.lo}~{r.hi}mm，上限 {region_cap[k]}mm）容量不足："
+                f"仅能由该区收短的段就至少需要 {forced_by_region[k]}mm，"
+                "上限被跨段共用占满"
             )
             return msgs
 
